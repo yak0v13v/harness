@@ -454,7 +454,7 @@
       "name": "rust-engineer",
       "repo": "https://github.com/jeffallan/claude-skills",
       "ref": "main",
-      "path": "skills/rust-engineer"
+      "path": "plugin/skills/rust-engineer"
     }
   ]
 }

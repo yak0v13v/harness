@@ -359,9 +359,9 @@
   "rust-engineer": {
     "plugin": "rust",
     "repo": "https://github.com/jeffallan/claude-skills",
-    "path": "skills/rust-engineer",
+    "path": "plugin/skills/rust-engineer",
     "ref": "main",
-    "commit": "67c1961b180dc92cf08983344627109e983e8f51"
+    "commit": "2a775921812cc1621a104c29adc2a72d0d243b9d"
   },
   "saga-orchestration": {
     "plugin": "backend",
