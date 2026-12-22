@@ -8,6 +8,9 @@
 // Works in monorepos: every package.json in the git repository is a candidate
 // package (the root one is optional). A changed file belongs to the nearest
 // package above it that has checks, and only packages with changes are checked.
+// Changes are measured against the commit the session started from, so work the
+// agent has already committed is checked too. Resuming or compacting a session
+// keeps its original baseline.
 // Outside git, the nearest package.json above the working directory is checked
 // on every stop.
 //
@@ -43,15 +46,22 @@ async function main() {
   const state = readJson(statePath) || { fingerprints: {}, attempts: 0 };
   const saved = state.fingerprints || {};
 
+  // Compaction and resume continue the same session: a new baseline would hide
+  // changes that have not been checked yet.
+  const continued = input.source === "compact" || input.source === "resume";
+  if (mode === "baseline" && continued && input.session_id && state.base) return;
+
   const packages = repo ? discoverPackages(repo) : discoverSinglePackage(scope);
   if (packages.length === 0) return;
 
   if (mode === "baseline") {
-    writeJson(statePath, { fingerprints: fingerprints(repo, packages), attempts: 0 });
+    const base = headCommit(repo);
+    writeJson(statePath, { base, fingerprints: fingerprints(repo, packages, base), attempts: 0 });
     return;
   }
 
-  const current = fingerprints(repo, packages);
+  const base = objectExists(repo, state.base) ? state.base : headCommit(repo);
+  const current = fingerprints(repo, packages, base);
   const changed = packages.filter((p) => !repo || current[p.rel] !== saved[p.rel]);
   if (changed.length === 0) return;
 
@@ -62,7 +72,7 @@ async function main() {
 
   // Packages that passed (or were unchanged) take their current state;
   // failed ones keep the saved state so the next stop checks them again.
-  const after = fingerprints(repo, packages);
+  const after = fingerprints(repo, packages, base);
   const keep = (rels) => {
     const next = { ...after };
     for (const rel of rels) {
@@ -73,21 +83,25 @@ async function main() {
   };
 
   if (failed.length === 0) {
-    writeJson(statePath, { fingerprints: after, attempts: 0 });
+    writeJson(statePath, { base, fingerprints: after, attempts: 0 });
     return;
   }
 
   const names = failed.map(label).join(", ");
   if (state.attempts >= MAX_BLOCKS) {
     // Give up on this state; check again once the files change.
-    writeJson(statePath, { fingerprints: after, attempts: 0 });
+    writeJson(statePath, { base, fingerprints: after, attempts: 0 });
     output({
       systemMessage: `Frontend checks still failing after ${MAX_BLOCKS} attempts: ${names}`,
     });
     return;
   }
 
-  writeJson(statePath, { fingerprints: keep(failedPackages), attempts: state.attempts + 1 });
+  writeJson(statePath, {
+    base,
+    fingerprints: keep(failedPackages),
+    attempts: state.attempts + 1,
+  });
   const details = failed
     .map((r) => {
       const where = r.pkg.rel === "." ? "" : ` in \`${r.pkg.rel}/\``;
@@ -124,6 +138,18 @@ function git(cwd, ...args) {
 function gitRoot(cwd) {
   const res = git(cwd, "rev-parse", "--show-toplevel");
   return res.status === 0 ? path.resolve(res.stdout.trim()) : null;
+}
+
+// The current commit, or the empty tree in a repository without commits.
+function headCommit(repo) {
+  if (!repo) return null;
+  const head = git(repo, "rev-parse", "--verify", "--quiet", "HEAD");
+  if (head.status === 0) return head.stdout.trim();
+  return git(repo, "hash-object", "-t", "tree", "--stdin").stdout.trim();
+}
+
+function objectExists(repo, id) {
+  return Boolean(repo && id) && git(repo, "cat-file", "-e", id).status === 0;
 }
 
 function findProjectRoot(start) {
@@ -193,18 +219,18 @@ function owner(file, packages) {
   return packages.find((p) => p.rel === "." || file === p.rel || file.startsWith(p.rel + "/"));
 }
 
-// Per-package hash of the files that differ from HEAD (tracked changes plus
-// untracked files). A package with no changes has no entry; empty outside git.
-function fingerprints(repo, packages) {
+// Per-package hash of the files that differ from the base commit (committed or
+// not) plus untracked files. Committing a file doesn't change its signature.
+// A package with no changes has no entry; empty outside git.
+function fingerprints(repo, packages, base) {
   if (!repo) return {};
-  const res = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames");
-  if (res.status !== 0) return {};
+  const diff = git(repo, "diff", "--name-only", "--no-renames", "-z", base, "--");
+  const untracked = git(repo, "ls-files", "--others", "--exclude-standard", "-z");
+  if (diff.status !== 0 || untracked.status !== 0) return {};
 
+  const files = new Set((diff.stdout + untracked.stdout).split("\0").filter(Boolean));
   const byPackage = new Map();
-  for (const entry of String(res.stdout).split("\0")) {
-    if (entry.length < 4) continue;
-    const code = entry.slice(0, 2);
-    const file = entry.slice(3);
+  for (const file of files) {
     const pkg = owner(file, packages);
     if (!pkg) continue;
     let sig;
@@ -215,7 +241,7 @@ function fingerprints(repo, packages) {
       sig = "missing";
     }
     if (!byPackage.has(pkg.rel)) byPackage.set(pkg.rel, []);
-    byPackage.get(pkg.rel).push(`${code}\0${file}\0${sig}`);
+    byPackage.get(pkg.rel).push(`${file}\0${sig}`);
   }
 
   const result = {};
