@@ -23,7 +23,7 @@
     {
       "name": "rust",
       "source": "./plugins/rust",
-      "description": "Skills for Rust development"
+      "description": "Skills and hooks for Rust development"
     },
     {
       "name": "kotlin",
